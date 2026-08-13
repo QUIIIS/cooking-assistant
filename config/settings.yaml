@@ -1,0 +1,131 @@
+# ============================================================
+#  cooking-assistant 主配置文件
+#  所有模块的参数统一在这里管理，改一处全项目生效
+# ============================================================
+
+# ==================== 1. 火山引擎API配置 ====================
+# 所有模型都通过火山引擎的API调用，兼容OpenAI SDK
+volc_ark:
+  api_base: "https://ark.cn-beijing.volces.com/api/v3"   # API地址，火山引擎固定不变
+  api_key: "${VOLC_ARK_API_KEY}"                           # 从.env文件读取，保护密钥安全
+
+# ==================== 2. 模型ID配置 ====================
+# 项目使用三个模型，各司其职：
+#   text: 负责所有对话和问答
+#   vision: 负责识别用户上传的图片
+#   embedding: 负责把文字转成向量
+models:
+  # ---------- 文本模型 ----------
+  text:
+    name: "DeepSeek-V4-Flash"                              # 模型名称（仅用于日志显示）
+    model_id: "ep-20260808153318-czfdm"                    # 火山引擎推理接入点ID
+    temperature: 0.5                                       # 温度参数：0=保守精准，1=天马行空
+    max_tokens: 4096                                       # 单次回答的最大输出长度
+
+  # ---------- 多模态模型 ----------
+  vision:
+    name: "Doubao-Seed-2.1-Pro"                            # 模型名称
+    model_id: "ep-20260718220654-jbdmr"                    # 火山引擎推理接入点ID
+    temperature: 0.3                                       # 图片识别用低温度，减少幻觉
+    max_tokens: 2048                                       # 图片描述不需要太长，2048够用
+
+  # ---------- 向量模型 ----------
+  embedding:
+    name: "Doubao-Embedding-Vision"                        # 模型名称
+    model_id: "ep-20260718221407-ks26t"                    # 火山引擎推理接入点ID
+    dimension: 1024                                        # 输出向量维度
+
+# ==================== 3. 向量数据库配置 ====================
+# 使用ChromaDB存储菜谱的向量表示
+# 工作原理：每个菜谱分块 → Embedding模型转成向量 → 存入ChromaDB
+vector_store:
+  type: "chromadb"                                         # 数据库类型（还支持faiss，但ChromaDB更好用）
+  persist_dir: "./data/chroma_db"                          # 向量数据存储路径，重启后不丢失
+  collection_name: "cooking_recipes"                       # 集合名（相当于数据库的"表"）
+  distance_metric: "cosine"                                # 相似度算法：余弦相似度，适合文本语义
+
+# ==================== 4. 混合检索配置 ====================
+# 混合检索 = 向量语义检索 + BM25关键词检索 → RRF融合排序
+# 为什么混合？向量能理解"红烧肉"和"东坡肉"语义相近
+#           BM25能精确匹配"五花肉"这个关键词
+retrieval:
+  # ---------- 向量检索 ----------
+  vector_search:
+    top_k: 10                                              # 向量检索返回前10个最相似结果
+
+  # ---------- BM25关键词检索 ----------
+  keyword_search:
+    top_k: 10                                              # 关键词检索返回前10个结果
+    bm25_k1: 1.5                                           # BM25的k1参数：控制词频饱和度
+                                                           # 值越大，词频对得分影响越大
+    bm25_b: 0.75                                           # BM25的b参数：控制文档长度归一化
+                                                           # 0=不考虑长度，1=完全按长度归一化
+
+  # ---------- RRF融合 ----------
+  # RRF = Reciprocal Rank Fusion（倒数排名融合）
+  # 原理：综合两个检索结果的排名，算出最终排序
+  # 公式：score(doc) = Σ 1/(k + rank_i(doc))
+  fusion:
+    method: "rrf"                                          # 融合方法：rrf（倒数排名融合）
+    rrf_k: 60                                              # RRF的k值：平滑因子
+                                                           # 值越大，排名差异对最终得分影响越小
+    final_top_k: 5                                         # 融合后最终返回给LLM的结果数
+
+  # ---------- 重排序器（可选）----------
+  # 用Cross-Encoder对融合结果进行二次精排，更准但更慢
+  reranker:
+    enabled: false                                         # 默认关闭，追求速度
+    model: "cross-encoder/ms-marco-MiniLM-L-6-v2"          # 重排序模型名称
+    top_n: 3                                               # 重排序后保留前3个结果
+
+# ==================== 5. 文档处理配置 ====================
+# 控制Markdown菜谱如何被解析和分块
+document_processing:
+  # 分块策略
+  # 为什么要分块？Embedding模型有长度限制，且小块检索更精准
+  chunking:
+    strategy: "heading"                                    # 策略：heading = 按##标题分割
+                                                           #           fixed = 固定长度分割
+    chunk_size: 800                                        # 每块最大字符数（heading策略下作为参考值）
+    chunk_overlap: 100                                     # 相邻块之间重叠的字符数
+                                                           # 为什么重叠？防止关键信息恰好被切断
+
+  # 元数据提取
+  metadata:
+    extract_frontmatter: true                              # 是否解析MD文件顶部的YAML元数据
+                                                           # 如：菜系、难度、烹饪时间
+    extract_from_filename: true                            # 是否从文件名提取菜名
+                                                           # 如：红烧肉.md → 菜名=红烧肉
+
+# ==================== 6. RAG流程配置 ====================
+# 控制"检索 → 构建上下文 → 生成回答"的完整流程
+rag:
+  # Prompt模板文件路径
+  system_prompt_file: "config/prompts/system_prompt.txt"   # 定义AI角色："你是一个专业厨师..."
+  cooking_prompt_file: "config/prompts/cooking_prompt.txt"  # 做菜问答的具体模板
+
+  # 上下文构建
+  context:
+    max_context_length: 4000                               # 拼接给LLM的菜谱内容最大长度
+                                                           # 超过这个长度会截断，避免超token
+    include_metadata: true                                 # 是否在上下文中附带菜系、难度等元数据
+
+  # 对话历史
+  conversation:
+    max_history: 10                                        # 保留最近10轮对话，让AI记住上下文
+
+# ==================== 7. API服务配置 ====================
+server:
+  host: "0.0.0.0"                                          # 监听所有网络接口（本机+局域网）
+  port: 8000                                               # 服务端口号
+  debug: true                                              # 调试模式：代码修改后自动重载
+  cors_origins:                                            # 允许哪些前端页面调用API
+    - "http://localhost:3000"                              # React/Vue开发服务器
+    - "http://localhost:5173"                              # Vite开发服务器
+
+# ==================== 8. 日志配置 ====================
+logging:
+  level: "INFO"                                            # 日志级别：DEBUG < INFO < WARNING < ERROR
+  format: "{time:YYYY-MM-DD HH:mm:ss} | {level} | {name}:{function}:{line} | {message}"
+  rotation: "10 MB"                                        # 单个日志文件超过10MB自动创建新文件
+  retention: "7 days"                                      # 自动删除7天前的旧日志
